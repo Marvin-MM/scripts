@@ -1,0 +1,254 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Antigravity IDE user-space updater for Linux (all distros, XDG best practices)
+# Because Google distributes Antigravity IDE 2.x for Linux only as tarballs
+# (the legacy RPM/APT repos stopped at 1.23.2), this script provides safe,
+# atomic, zero-sudo updates with automatic user-data backups (using CoW reflinks
+# when supported by the filesystem, such as Btrfs or XFS).
+
+XDG_DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
+
+INSTALL_DIR="${HOME}/.local/opt/antigravity-ide"
+BIN_DIR="${HOME}/.local/bin"
+APP_DIR="${XDG_DATA_HOME}/applications"
+COMPLETIONS_DIR="${XDG_DATA_HOME}/bash-completion/completions"
+BACKUP_ROOT="${XDG_DATA_HOME}/antigravity-ide-backups"
+DOWNLOAD_PAGE="https://antigravity.google/download"
+
+MODE="update"
+FORCE=0
+LOCAL_TARBALL=""
+
+usage() {
+    cat <<'EOF'
+Usage: update-antigravity-ide [OPTIONS]
+
+Options:
+  --check                 Check current vs latest official version without installing
+  --force                 Reinstall even if already on the latest version
+  --from-tarball <path>   Install/update from a local Antigravity IDE .tar.gz file
+  -h, --help              Show this help message
+EOF
+}
+
+require_cmd() {
+    if ! command -v "$1" >/dev/null 2>&1; then
+        echo "Error: Required command '$1' is not installed." >&2
+        exit 1
+    fi
+}
+
+copy_tree() {
+    cp -a --reflink=auto "$1" "$2" 2>/dev/null || cp -a "$1" "$2"
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --check)
+            MODE="check"
+            shift
+            ;;
+        --force)
+            FORCE=1
+            shift
+            ;;
+        --from-tarball)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: --from-tarball requires a file path" >&2
+                exit 1
+            fi
+            LOCAL_TARBALL="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+for cmd in curl python3 tar gzip mktemp; do
+    require_cmd "$cmd"
+done
+
+get_installed_version() {
+    local product_json="${INSTALL_DIR}/resources/app/product.json"
+    if [[ -f "$product_json" ]]; then
+        python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("ideVersion","unknown"))' "$product_json" 2>/dev/null || echo "unknown"
+    else
+        echo "not-installed"
+    fi
+}
+
+get_arch_slug() {
+    case "$(uname -m)" in
+        x86_64) echo "linux-x64" ;;
+        aarch64|arm64) echo "linux-arm" ;;
+        *)
+            echo "Error: Unsupported architecture: $(uname -m)" >&2
+            exit 1
+            ;;
+    esac
+}
+
+fetch_latest_info() {
+    local arch_slug="$1"
+    local html
+    html="$(curl -fsSL "$DOWNLOAD_PAGE")"
+    python3 -c '
+import re, sys
+
+arch = sys.argv[1]
+html = sys.stdin.read()
+pattern = rf"https://edgedl\.me\.gvt1\.com/edgedl/release2/[^\"\s<>]+/antigravity/stable/([0-9]+\.[0-9]+\.[0-9]+)-[^/\"\s<>]+/{re.escape(arch)}/Antigravity%20IDE\.tar\.gz"
+m = re.search(pattern, html)
+if not m:
+    sys.exit(1)
+print(m.group(1))
+print(m.group(0))
+' "$arch_slug" <<<"$html"
+}
+
+write_desktop_entry() {
+    mkdir -p "$APP_DIR"
+    local icon_path="${INSTALL_DIR}/resources/app/resources/linux/code.png"
+    cat > "${APP_DIR}/antigravity-ide.desktop" <<EOF
+[Desktop Entry]
+Name=Antigravity IDE
+Comment=Google Antigravity AI-first IDE
+GenericName=Text Editor
+Exec=${INSTALL_DIR}/antigravity-ide %F
+TryExec=${INSTALL_DIR}/antigravity-ide
+Icon=${icon_path}
+Type=Application
+StartupNotify=false
+StartupWMClass=Antigravity IDE
+Categories=Development;IDE;
+MimeType=text/plain;inode/directory;application/x-antigravity-ide-workspace;
+Actions=new-empty-window;
+Keywords=vscode;antigravity;ide;ai;
+
+[Desktop Action new-empty-window]
+Name=New Empty Window
+Exec=${INSTALL_DIR}/antigravity-ide --new-window %F
+Icon=${icon_path}
+EOF
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
+    fi
+}
+
+backup_user_data() {
+    local ts="$1"
+    local bdir="${BACKUP_ROOT}/backup-${ts}"
+    mkdir -p "$bdir"
+    echo "Backing up user data to ${bdir}..."
+    [[ -d "${XDG_CONFIG_HOME}/Antigravity IDE" ]] && copy_tree "${XDG_CONFIG_HOME}/Antigravity IDE" "${bdir}/config-Antigravity-IDE"
+    [[ -d "${HOME}/.antigravity-ide" ]] && copy_tree "${HOME}/.antigravity-ide" "${bdir}/dot-antigravity-ide"
+    [[ -d "${HOME}/.gemini/antigravity-ide" ]] && copy_tree "${HOME}/.gemini/antigravity-ide" "${bdir}/gemini-antigravity-ide"
+}
+
+INSTALLED_VER="$(get_installed_version)"
+ARCH_SLUG="$(get_arch_slug)"
+
+if [[ -n "$LOCAL_TARBALL" ]]; then
+    if [[ ! -f "$LOCAL_TARBALL" ]]; then
+        echo "Error: Tarball not found: $LOCAL_TARBALL" >&2
+        exit 1
+    fi
+    LATEST_VER="$(tar -xOzf "$LOCAL_TARBALL" --wildcards '*/resources/app/product.json' 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("ideVersion","unknown"))' 2>/dev/null || echo "unknown")"
+    DOWNLOAD_URL="local:${LOCAL_TARBALL}"
+else
+    echo "Checking latest Antigravity IDE release for ${ARCH_SLUG}..."
+    mapfile -t INFO < <(fetch_latest_info "$ARCH_SLUG") || {
+        echo "Error: Could not parse latest Linux download URL from ${DOWNLOAD_PAGE}" >&2
+        exit 1
+    }
+    LATEST_VER="${INFO[0]}"
+    DOWNLOAD_URL="${INFO[1]}"
+fi
+
+echo "Installed version : ${INSTALLED_VER}"
+echo "Available version : ${LATEST_VER}"
+
+if [[ "$MODE" == "check" ]]; then
+    if [[ "$INSTALLED_VER" == "$LATEST_VER" ]]; then
+        echo "Status: Antigravity IDE is up to date (${INSTALLED_VER})."
+        exit 0
+    else
+        echo "Status: Update available (${INSTALLED_VER} -> ${LATEST_VER})."
+        echo "Run 'update-antigravity-ide' to install it."
+        exit 0
+    fi
+fi
+
+if [[ "$INSTALLED_VER" == "$LATEST_VER" && "$FORCE" -ne 1 ]]; then
+    echo "Antigravity IDE is already up to date (${INSTALLED_VER}). Use --force to reinstall."
+    exit 0
+fi
+
+if command -v pgrep >/dev/null 2>&1 && pgrep -x antigravity-ide >/dev/null 2>&1; then
+    echo "Error: Antigravity IDE is currently running. Close all windows and re-run." >&2
+    exit 1
+fi
+
+TMP_DIR="$(mktemp -d)"
+STAGE_DIR=""
+cleanup() {
+    rm -rf "${TMP_DIR:-}" "${STAGE_DIR:-}"
+}
+trap cleanup EXIT
+
+TARBALL_PATH="$LOCAL_TARBALL"
+if [[ -z "$TARBALL_PATH" ]]; then
+    TARBALL_PATH="${TMP_DIR}/antigravity-ide.tar.gz"
+    echo "Downloading Antigravity IDE ${LATEST_VER}..."
+    curl -fL --retry 3 --progress-bar -o "$TARBALL_PATH" "$DOWNLOAD_URL"
+fi
+
+echo "Verifying archive integrity..."
+gzip -t "$TARBALL_PATH"
+
+TS="$(date +%Y%m%d-%H%M%S)"
+backup_user_data "$TS"
+
+mkdir -p "$(dirname "$INSTALL_DIR")" "$BIN_DIR"
+STAGE_DIR="${INSTALL_DIR}.staging-${TS}"
+mkdir -p "$STAGE_DIR"
+
+echo "Extracting to staging directory..."
+tar -xzf "$TARBALL_PATH" --strip-components=1 -C "$STAGE_DIR"
+
+if [[ ! -x "${STAGE_DIR}/antigravity-ide" || ! -x "${STAGE_DIR}/bin/antigravity-ide" ]]; then
+    echo "Error: Extracted archive is missing expected Antigravity IDE binaries." >&2
+    exit 1
+fi
+
+if [[ -d "$INSTALL_DIR" ]]; then
+    rm -rf "${INSTALL_DIR}.prev"
+    mv "$INSTALL_DIR" "${INSTALL_DIR}.prev"
+fi
+mv "$STAGE_DIR" "$INSTALL_DIR"
+STAGE_DIR=""
+
+ln -sfn "${INSTALL_DIR}/bin/antigravity-ide" "${BIN_DIR}/antigravity-ide"
+ln -sfn "${INSTALL_DIR}/bin/antigravity-ide" "${BIN_DIR}/agy-ide"
+
+if [[ -f "${INSTALL_DIR}/resources/completions/bash/antigravity-ide" ]]; then
+    mkdir -p "$COMPLETIONS_DIR"
+    ln -sfn "${INSTALL_DIR}/resources/completions/bash/antigravity-ide" \
+        "${COMPLETIONS_DIR}/antigravity-ide"
+fi
+
+write_desktop_entry
+
+NEW_VER="$(get_installed_version)"
+echo "Successfully updated Antigravity IDE: ${INSTALLED_VER} -> ${NEW_VER}"
+echo "Previous install (if any) kept at: ${INSTALL_DIR}.prev"
